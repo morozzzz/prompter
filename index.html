@@ -21,7 +21,7 @@ input[type=range]{width:100%;accent-color:var(--accent)}
 #script{display:flex;flex-direction:column;gap:9px}
 .line{padding:14px 15px;border:1px solid var(--border);border-radius:14px;background:var(--panel);white-space:pre-wrap;overflow-wrap:anywhere;transition:background .15s,border-color .15s;cursor:pointer}
 .line .speaker{display:block;color:var(--accent);font-size:.72em;font-weight:800;letter-spacing:.07em;text-transform:uppercase;margin-bottom:5px}
-.line.current{background:var(--current);border:2px solid var(--accent);padding:13px 14px}
+.line.current{background:var(--current);border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
 .line.next{background:var(--panel);border-color:var(--border)}
 .line .tag{float:right;font-size:.65em;color:var(--muted);font-weight:600}
 .empty{border:1px dashed var(--border);padding:28px 18px;text-align:center;border-radius:16px;color:var(--muted)}
@@ -52,7 +52,7 @@ body.large .line{line-height:1.55}
 <script>
 (()=>{
 const $=id=>document.getElementById(id);
-let lines=[],current=0,recognition=null,listening=false,manualStop=false,lastHeard="",lastAdvance=0,finalBuffer="",lastSpeechError="",sessionStarted=false,scrollFrame=0,scrollTarget=0,scrollCurrent=0;
+let lines=[],current=0,recognition=null,listening=false,manualStop=false,lastHeard="",lastAdvance=0,finalBuffer="",lastSpeechError="",sessionStarted=false,scrollFrame=0,scrollTarget=0,scrollLastTime=0,scrollVelocity=0,readingWordCursor=0,readingOffset=0,lastLineSwitch=0,lastScrollReason='';
 const demo=`АННА: Ты действительно собираешься уйти?
 МИХАИЛ: Я не знаю. Мне нужно подумать.
 АННА: Ты всегда так говоришь, когда разговор становится сложным.
@@ -78,26 +78,77 @@ function render(){
  });
  $('counter').textContent=(lines.length?current+1:0)+' / '+lines.length;
 }
-function smoothScrollTo(y){
+// Единственный постоянный скролл-аниматор. Новые цели плавно меняют направление
+// движения, но не запускают второй конкурирующий requestAnimationFrame.
+function smoothScrollTo(y, speed=0.9){
  scrollTarget=Math.max(0,Math.min(document.documentElement.scrollHeight-innerHeight,y));
+ scrollVelocity=Math.max(0.18,Math.min(1.35,speed));
  if(scrollFrame)return;
- scrollCurrent=window.scrollY;
- const step=()=>{const delta=scrollTarget-scrollCurrent;scrollCurrent+=delta*0.16;if(Math.abs(delta)<1.5){window.scrollTo(0,scrollTarget);scrollFrame=0;return;}window.scrollTo(0,scrollCurrent);scrollFrame=requestAnimationFrame(step)};
+ scrollLastTime=performance.now();
+ const step=now=>{
+  const dt=Math.min(40,now-scrollLastTime);scrollLastTime=now;
+  const currentY=window.scrollY,delta=scrollTarget-currentY;
+  if(Math.abs(delta)<1.2){window.scrollTo(0,scrollTarget);scrollFrame=0;return;}
+  // Скорость ограничена: короткие корректировки мягкие, длинные переходы быстрее.
+  const maxStep=Math.max(0.7,dt*scrollVelocity*(Math.abs(delta)>innerHeight*0.65?1.05:0.62));
+  const stepY=Math.sign(delta)*Math.min(Math.abs(delta),maxStep);
+  window.scrollTo(0,currentY+stepY);
+  scrollFrame=requestAnimationFrame(step);
+ };
  scrollFrame=requestAnimationFrame(step);
 }
 function setCurrent(i,scroll){
- const next=Math.max(0,Math.min(lines.length-1,i));if(next===current)return;current=next;render();
- if(scroll){const el=$('script').children[current];if(el)smoothScrollTo(window.scrollY+el.getBoundingClientRect().top-24);}
+ const next=Math.max(0,Math.min(lines.length-1,i));if(next===current)return;
+ const old=current;current=next;readingWordCursor=0;readingOffset=0;lastLineSwitch=Date.now();
+ const root=$('script');
+ const oldEl=root.children[old],newEl=root.children[next];
+ if(oldEl){oldEl.classList.remove('current');const oldTag=oldEl.querySelector('.tag');if(oldTag)oldTag.remove();}
+ if(newEl){newEl.classList.add('current');const tag=document.createElement('span');tag.className='tag';tag.textContent='СЕЙЧАС';newEl.appendChild(tag);}
+ $('counter').textContent=(lines.length?current+1:0)+' / '+lines.length;
+ if(scroll && newEl){
+  const r=newEl.getBoundingClientRect();
+  const headerBottom=$('status').closest('header').getBoundingClientRect().bottom;
+  const topLimit=headerBottom+22, bottomLimit=innerHeight*0.84;
+  // Если реплика уже комфортно видна — вообще не двигаем экран.
+  // Если она в нижней зоне, поднимаем ближе к верху; если вне экрана — ставим у верхнего края.
+  if(r.top<topLimit){
+   smoothScrollTo(window.scrollY+r.top-topLimit,0.78);
+  }else if(r.bottom>bottomLimit){
+   const desiredTop=Math.max(topLimit,innerHeight*0.16);
+   smoothScrollTo(window.scrollY+r.top-desiredTop,Math.abs(r.top-desiredTop)>innerHeight*0.7?1.12:0.82);
+  }
+ }
 }
 function updateReadingScroll(spoken){
- const el=$('script').children[current];if(!el)return;const node=el.querySelector('.lineText')?.firstChild;if(!node)return;
+ if(Date.now()-lastLineSwitch<250)return;
+ const el=$('script').children[current];if(!el)return;
+ const node=el.querySelector('.lineText')?.firstChild;if(!node)return;
  const words=[...node.textContent.matchAll(/[\p{L}\p{N}]+/gu)];if(!words.length)return;
- const heard=tokens(spoken);if(!heard.length)return;let cursor=0,lastEnd=-1;
- for(const hw of heard){let found=-1;for(let j=cursor;j<words.length;j++){const lw=norm(words[j][0]);const sim=(hw.length>=4&&lw.length>=4)?editSimilarity(hw,lw):(hw===lw?1:0);if(sim>=0.68){found=j;break;}}if(found>=0){lastEnd=words[found].index+words[found][0].length;cursor=found+1;}}
- if(lastEnd<0)return;
- const range=document.createRange();range.setStart(node,Math.min(lastEnd,node.length));range.collapse(true);const rect=range.getBoundingClientRect();
- const comfortable=innerHeight*0.58;
- if(rect.top>innerHeight*0.72||rect.top<innerHeight*0.18){smoothScrollTo(window.scrollY+rect.top-comfortable);}
+ const heard=tokens(spoken);if(!heard.length)return;
+ // Только продвижение вперёд: повторы interim-результатов не возвращают каретку назад.
+ let cursor=Math.max(0,readingWordCursor-2),furthest=readingWordCursor-1;
+ for(const hw of heard){
+  let found=-1;
+  for(let j=cursor;j<words.length;j++){
+   const lw=norm(words[j][0]);
+   const sim=(hw.length>=4&&lw.length>=4)?editSimilarity(hw,lw):(hw===lw?1:0);
+   if(sim>=0.68){found=j;break;}
+  }
+  if(found>=0){furthest=Math.max(furthest,found);cursor=found+1;}
+ }
+ if(furthest<readingWordCursor)return;
+ readingWordCursor=furthest+1;
+ const lastEnd=words[furthest].index+words[furthest][0].length;
+ if(lastEnd<=readingOffset)return;readingOffset=lastEnd;
+ const range=document.createRange();range.setStart(node,Math.min(lastEnd,node.length));range.collapse(true);
+ const rect=range.getBoundingClientRect();
+ // Держим текущую позицию чтения в нижней половине комфортной зоны.
+ // Прокрутка запускается небольшими порциями и никогда не идёт назад из-за interim-текста.
+ const readingBand=innerHeight*0.72;
+ if(rect.bottom>readingBand){
+  const target=window.scrollY+rect.top-innerHeight*0.48;
+  smoothScrollTo(Math.max(window.scrollY,target),0.38);
+ }
 }
 function norm(s){return s.toLocaleLowerCase().replace(/ё/g,'е').replace(/[^\p{L}\p{N}\s]/gu,' ').replace(/\s+/g,' ').trim()}
 const stopWords=new Set('и а но да нет я ты он она оно мы вы они мне меня тебе тебя ему ее его это так как что чтобы если то в во на не ни по к от до за из у с со для про при уже еще очень всегда тогда просто когда быть был была были есть'.split(' '));
@@ -276,8 +327,8 @@ function stopMic(){
  if(recognition){try{recognition.stop()}catch(e){}}
  $('mic').textContent='🎙 Включить микрофон';$('status').textContent='Прослушивание выключено';
 }
-$('file').addEventListener('change',async e=>{const f=e.target.files[0];if(!f)return;const txt=await f.text();lines=parse(txt);current=0;render();$('status').textContent='Загружен файл: '+f.name});
-$('demo').onclick=()=>{lines=parse(demo);current=0;render();$('status').textContent='Загружен демонстрационный сценарий'};
+$('file').addEventListener('change',async e=>{const f=e.target.files[0];if(!f)return;const txt=await f.text();lines=parse(txt);current=0;readingWordCursor=0;readingOffset=0;render();$('status').textContent='Загружен файл: '+f.name});
+$('demo').onclick=()=>{lines=parse(demo);current=0;readingWordCursor=0;readingOffset=0;render();$('status').textContent='Загружен демонстрационный сценарий'};
 $('mic').onclick=()=>listening?stopMic():startMic();
 $('prev').onclick=()=>setCurrent(current-1,true);$('next').onclick=()=>setCurrent(current+1,true);
 $('fontSize').oninput=e=>{$('sizeVal').textContent=e.target.value;document.querySelectorAll('.line').forEach(el=>el.style.fontSize=e.target.value+'px')};
